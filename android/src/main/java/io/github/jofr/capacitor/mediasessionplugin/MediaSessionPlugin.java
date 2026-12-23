@@ -11,16 +11,19 @@ import android.os.IBinder;
 import android.os.Looper;
 import android.util.Base64;
 import android.util.Log;
+import android.webkit.WebView;
 
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
 import androidx.annotation.VisibleForTesting;
+import androidx.core.app.NotificationManagerCompat;
 
 import com.getcapacitor.JSArray;
 import com.getcapacitor.JSObject;
 import com.getcapacitor.Plugin;
 import com.getcapacitor.PluginCall;
 import com.getcapacitor.PluginMethod;
+import com.getcapacitor.WebViewListener;
 import com.getcapacitor.annotation.CapacitorPlugin;
 
 import org.json.JSONException;
@@ -150,6 +153,26 @@ public class MediaSessionPlugin extends Plugin {
      * runnables.
      */
     private volatile boolean destroyed = false;
+
+    /**
+     * Whether the page currently loaded in the WebView has set any session state or handler. Lets
+     * {@link #resetSessionForNewPage} skip the first page load, when there is nothing to reset.
+     */
+    private volatile boolean sessionTouchedByPage = false;
+
+    /**
+     * Capacitor drops every saved call when the WebView starts loading a page, so the action
+     * handlers this plugin holds from the previous page can never be delivered again, and that
+     * page's audio is gone. Left alone, the notification would stay up showing the old page's
+     * state, with buttons that reach nothing.
+     */
+    private final WebViewListener pageListener = new WebViewListener() {
+        @Override
+        public void onPageStarted(WebView webView) {
+            // Onto the bridge thread, where the session fields are written.
+            getBridge().execute(MediaSessionPlugin.this::resetSessionForNewPage);
+        }
+    };
 
     /**
      * Loads encoded cover art bytes for a given artwork {@code src}. Indirection over
@@ -310,6 +333,13 @@ public class MediaSessionPlugin extends Plugin {
         }
         Log.i(TAG, "load: foregroundService='" + foregroundServiceConfig
                 + "' startServiceOnlyDuringPlayback=" + startServiceOnlyDuringPlayback);
+
+        // A notification that outlived an earlier process has a dead session behind it (see
+        // MediaSessionService.onCreate, which clears it too, but the service may not be created
+        // before playback starts).
+        NotificationManagerCompat.from(getContext()).cancel(MediaSessionService.MEDIA_NOTIFICATION_ID);
+
+        getBridge().addWebViewListener(pageListener);
 
         if (!startServiceOnlyDuringPlayback) {
             // Defer one looper turn so that EVERY mutation of service/serviceBindingRequested happens
@@ -848,6 +878,7 @@ public class MediaSessionPlugin extends Plugin {
 
     @PluginMethod
     public void setMetadata(PluginCall call) {
+        sessionTouchedByPage = true;
         // Text fields are applied synchronously on the bridge thread (current-field defaults).
         title = call.getString("title", title);
         artist = call.getString("artist", artist);
@@ -961,8 +992,55 @@ public class MediaSessionPlugin extends Plugin {
         notifyListeners("sessionunavailable", event, true);
     }
 
+    /**
+     * Returns the session to its state at load, for a page that has just started loading: no
+     * metadata, playback state {@code none}, no action handlers, no audio focus. Runs on the
+     * bridge thread like the plugin methods, and finishes on the main looper.
+     */
+    @VisibleForTesting
+    void resetSessionForNewPage() {
+        if (!sessionTouchedByPage) {
+            return;
+        }
+        sessionTouchedByPage = false;
+        Log.i(TAG, "resetSessionForNewPage: the WebView is loading a new page — clearing the"
+                + " previous page's session (playbackState=" + playbackState + ")");
+        title = "";
+        artist = "";
+        album = "";
+        artworkMetadata = null;
+        playbackState = "none";
+        duration = 0.0;
+        position = 0.0;
+        playbackRate = 1.0;
+        mainHandler.post(() -> {
+            if (destroyed) {
+                return;
+            }
+            for (PluginCall call : actionHandlers.values()) {
+                if (call.isKeptAlive() && !call.isReleased()) {
+                    call.release(getBridge());
+                }
+            }
+            actionHandlers.clear();
+            customActions.clear();
+            // Discards the result of an artwork fetch still in flight.
+            artworkGeneration++;
+            artworkData = null;
+            if (audioFocusController != null) {
+                audioFocusController.onJsPlaybackState("none");
+                audioFocusController.setPolicy(false, false);
+            }
+            // Before any teardown, so the notification goes now rather than with the service.
+            pushPlayerState();
+            updateCustomLayout();
+            applyPlaybackState(false);
+        });
+    }
+
     @PluginMethod
     public void setPlaybackState(PluginCall call) {
+        sessionTouchedByPage = true;
         final String newState = call.getString("playbackState");
         if (!"none".equals(newState) && !"paused".equals(newState) && !"playing".equals(newState)) {
             // Browsers throw a TypeError when an invalid value is assigned to
@@ -1063,6 +1141,7 @@ public class MediaSessionPlugin extends Plugin {
      */
     @PluginMethod
     public void setAudioFocusPolicy(PluginCall call) {
+        sessionTouchedByPage = true;
         final String mode = call.getString("mode", "none");
         if (!"owned".equals(mode) && !"none".equals(mode)) {
             call.reject("mode must be 'owned' or 'none'");
@@ -1123,6 +1202,7 @@ public class MediaSessionPlugin extends Plugin {
 
     @PluginMethod
     public void setPositionState(PluginCall call) {
+        sessionTouchedByPage = true;
         // Omitted fields preserve the previously set values (mirroring setMetadata's text defaulting);
         // pass 0/0/1 explicitly to reset.
         duration = call.getDouble("duration", this.duration);
@@ -1203,6 +1283,7 @@ public class MediaSessionPlugin extends Plugin {
      */
     @PluginMethod(returnType = PluginMethod.RETURN_CALLBACK)
     public void setActionHandler(PluginCall call) {
+        sessionTouchedByPage = true;
         final String action = call.getString("action");
         if (action == null || action.isEmpty()) {
             call.reject("action is required");
@@ -1375,6 +1456,7 @@ public class MediaSessionPlugin extends Plugin {
         // touching the released player/state. Then clear pending main-looper callbacks BEFORE
         // shutting down the artwork executor / stopping the service, so nothing re-posts afterwards.
         destroyed = true;
+        getBridge().removeWebViewListener(pageListener);
         if (audioFocusController != null) {
             // Gives focus back and unregisters the receivers before the WebView goes away; nothing
             // could resume playback afterwards.
