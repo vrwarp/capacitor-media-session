@@ -6,6 +6,13 @@
 
 * **Opt-in audio focus and phone-call interruptions (Android).** `setAudioFocusPolicy({ mode: 'owned' })` makes the plugin request Android audio focus when playback starts and report calls, other apps taking over and unplugged headphones through a new `interruption` event (`phase`, `reason`, `shouldResume`). During a call the proxy player reports a transient-focus-loss suppression, so the media notification and foreground service survive a long call; the end is reported only once the audio mode is back to normal. Default `'none'` keeps the previous behaviour. No new permission; Media3 stays at 1.4.1.
 
+### Fixed
+
+* **Tapping the media notification now opens the app (Android).** The session was built without a session activity, so the notification had no content intent: a tap on it, or on the media controls in the quick settings and on the lock screen, did nothing. The session activity is now the app's launcher activity, sent the way a launcher icon sends it, so a running task is brought forward as it is.
+* **No media notification is left behind without a live session (Android).** When playback pauses, Media3 detaches the notification from the service, so it survived the process: swiping the app away while paused, or the system reclaiming the paused app, left a notification whose play button and tap did nothing. The notification is now removed as soon as the task is swiped away while not playing and when the service is destroyed, and one left by a process the system killed is removed the next time the app starts.
+* **A start with no WebView attached no longer leaves a dead service or crashes the app (Android).** The play button of a leftover notification, or a media button, could start the service in a fresh process with no WebView to play anything. Media3 builds that play action with `getForegroundService`, and nothing then called `startForeground`, which the system answers by crashing the app a few seconds later. The service now enters the foreground for an instant, removes the notification and stops.
+* **Reloading the page clears the previous page's session (Android).** Capacitor drops every saved call when the WebView starts loading a page, but the plugin kept the previous page's action handlers and playback state: the notification stayed up showing the old state, and its buttons resolved calls that no longer led anywhere. On page start the session now returns to its state at load (no metadata, `'none'`, no handlers, no audio focus) until the new page sets it.
+
 ## 4.2.0
 
 Production-hardening release: test coverage, failure resilience, cross-platform parity and performance.

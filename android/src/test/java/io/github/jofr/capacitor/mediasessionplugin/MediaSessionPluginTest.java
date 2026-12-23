@@ -1934,4 +1934,78 @@ public class MediaSessionPluginTest {
         assertFalse(controller.isInterrupted());
         assertFalse(player.isInterrupted());
     }
+
+    // --- The WebView loads a new page -------------------------------------------------------------
+
+    @Test
+    public void pageLoadClearsThePreviousPagesSession() throws Exception {
+        PluginCall playCall = mockActionHandlerCall("play");
+        plugin.setActionHandler(playCall);
+        plugin.setMetadata(mockMetadataTextCall());
+        setPlaybackState("paused");
+        assertEquals(Player.STATE_READY, player.getPlaybackState());
+        assertEquals("Song Title", String.valueOf(player.getMediaMetadata().title));
+
+        plugin.resetSessionForNewPage();
+        idleMainLooper();
+
+        // Idle is what makes Media3 take the notification down.
+        assertEquals(Player.STATE_IDLE, player.getPlaybackState());
+        assertEquals("", String.valueOf(player.getMediaMetadata().title));
+        assertFalse(player.isCommandAvailable(Player.COMMAND_PLAY_PAUSE));
+        assertEquals("none", getPluginField("playbackState"));
+        verify(playCall).release(any());
+        assertFalse(plugin.hasActionHandler("play"));
+    }
+
+    @Test
+    public void controllerPlayAfterPageLoadDoesNotReachThePreviousPagesHandler() {
+        // Capacitor has already dropped the previous page's saved calls, so resolving one would
+        // go nowhere while the notification showed the command as taken.
+        PluginCall playCall = mockActionHandlerCall("play");
+        plugin.setActionHandler(playCall);
+        setPlaybackState("paused");
+
+        plugin.resetSessionForNewPage();
+        idleMainLooper();
+        plugin.actionCallback("play");
+
+        verify(playCall, never()).resolve(any(JSObject.class));
+    }
+
+    @Test
+    public void pageLoadTearsTheServiceDownInDuringPlaybackMode() throws Exception {
+        setPlaybackState("playing");
+        assertNotNull(getPluginField("service"));
+
+        plugin.resetSessionForNewPage();
+        idleMainLooper();
+        shadowOf(Looper.getMainLooper()).idleFor(SERVICE_TEARDOWN_DELAY_MS() + 1, TimeUnit.MILLISECONDS);
+
+        assertNull(getPluginField("service"));
+    }
+
+    @Test
+    public void firstPageLoadLeavesAnUntouchedSessionAlone() throws Exception {
+        // Nothing has been set yet when the app's first page starts loading: no teardown.
+        plugin.resetSessionForNewPage();
+        idleMainLooper();
+        shadowOf(Looper.getMainLooper()).idleFor(SERVICE_TEARDOWN_DELAY_MS() + 1, TimeUnit.MILLISECONDS);
+
+        assertNotNull(getPluginField("service"));
+    }
+
+    @Test
+    public void sessionSetByTheNewPageSurvivesUntilTheNextPageLoad() throws Exception {
+        setPlaybackState("playing");
+        plugin.resetSessionForNewPage();
+        idleMainLooper();
+
+        // The new page starts its own playback; a reset must not be pending for it.
+        setPlaybackState("playing");
+        shadowOf(Looper.getMainLooper()).idleFor(SERVICE_TEARDOWN_DELAY_MS() + 1, TimeUnit.MILLISECONDS);
+
+        assertEquals(Player.STATE_READY, player.getPlaybackState());
+        assertNotNull(getPluginField("service"));
+    }
 }

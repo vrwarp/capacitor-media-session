@@ -1,8 +1,12 @@
 package io.github.jofr.capacitor.mediasessionplugin;
 
+import android.app.Notification;
+import android.app.PendingIntent;
 import android.content.Intent;
+import android.content.pm.ServiceInfo;
 import android.net.Uri;
 import android.os.Binder;
+import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.IBinder;
@@ -12,9 +16,14 @@ import android.util.Log;
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
 import androidx.annotation.VisibleForTesting;
+import androidx.core.app.NotificationChannelCompat;
+import androidx.core.app.NotificationCompat;
 import androidx.core.app.NotificationManagerCompat;
+import androidx.core.app.ServiceCompat;
 import androidx.media3.common.Player;
+import androidx.media3.common.util.Util;
 import androidx.media3.session.CommandButton;
+import androidx.media3.session.DefaultMediaNotificationProvider;
 import androidx.media3.session.MediaSession;
 import androidx.media3.session.SessionCommand;
 import androidx.media3.session.SessionCommands;
@@ -50,6 +59,12 @@ public class MediaSessionService extends androidx.media3.session.MediaSessionSer
     // and routine across unit tests sharing a JVM.
     private static final AtomicInteger SESSION_COUNTER = new AtomicInteger(0);
 
+    /**
+     * Id of the media notification. The service uses Media3's default notification provider, so
+     * this is the id Media3 posts under, in this process and in every earlier one.
+     */
+    static final int MEDIA_NOTIFICATION_ID = DefaultMediaNotificationProvider.DEFAULT_NOTIFICATION_ID;
+
     @Nullable
     private MediaSession mediaSession;
     @Nullable
@@ -72,6 +87,13 @@ public class MediaSessionService extends androidx.media3.session.MediaSessionSer
      * matching session commands and layout. Only mutated on the main looper.
      */
     private ImmutableList<CommandButton> customButtons = ImmutableList.of();
+
+    /**
+     * Whether a local client is bound: the plugin, and with it the WebView that produces the audio.
+     * False in a process the system started for this service alone. Only touched on the main
+     * looper, by the binding callbacks.
+     */
+    private boolean localClientBound = false;
 
     /** Session mutation must happen on the app/main looper, mirroring the proxy-player discipline. */
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
@@ -108,6 +130,12 @@ public class MediaSessionService extends androidx.media3.session.MediaSessionSer
         // suppressed even though startForeground succeeds. Logged once so it is not a silent cause.
         Log.i(TAG, "onCreate: notificationsEnabled="
                 + NotificationManagerCompat.from(this).areNotificationsEnabled());
+
+        // When playback pauses Media3 detaches the notification from this service
+        // (STOP_FOREGROUND_DETACH), so it outlives a process the system kills while paused, with a
+        // dead session behind it: its buttons do nothing. This service has not posted anything
+        // yet, so whatever is showing under the id is such a leftover.
+        NotificationManagerCompat.from(this).cancel(MEDIA_NOTIFICATION_ID);
 
         player = new WebViewProxyPlayer();
 
@@ -182,9 +210,16 @@ public class MediaSessionService extends androidx.media3.session.MediaSessionSer
      */
     @VisibleForTesting
     MediaSession createSession(String sessionId) {
-        return new MediaSession.Builder(this, player)
+        MediaSession.Builder builder = new MediaSession.Builder(this, player)
                 .setId(sessionId)
-                .setCallback(sessionCallback)
+                .setCallback(sessionCallback);
+        // Without a session activity the notification has no content intent, and tapping it (or
+        // the media controls in the quick settings and on the lock screen) does nothing.
+        PendingIntent sessionActivity = buildSessionActivity();
+        if (sessionActivity != null) {
+            builder.setSessionActivity(sessionActivity);
+        }
+        return builder
                 // While an audio interruption (a phone call) suppresses playback, keep reporting
                 // PLAYING to the system rather than PAUSED, so the platform's inactive-media timer
                 // does not reclaim the session during a long call. The only suppression this
@@ -208,13 +243,103 @@ public class MediaSessionService extends androidx.media3.session.MediaSessionSer
 
     @Override
     public int onStartCommand(@Nullable Intent intent, int flags, int startId) {
+        final String action = intent != null ? intent.getAction() : null;
+        if (!localClientBound) {
+            // Nothing can act on this start: playback is produced by the WebView, and none is
+            // attached. This is what a media button, or a tap on a notification that outlived the
+            // process that posted it, gets when it brings the service up in a fresh process.
+            Log.w(TAG, "onStartCommand: action=" + action + " startId=" + startId
+                    + " but no WebView is attached — nothing can play; removing the notification"
+                    + " and stopping");
+            stopWithoutWebView();
+            return START_NOT_STICKY;
+        }
         // Preserve Media3's media-button / foreground handling, but do not let the OS resurrect a
         // sessionless zombie: this proxy mirrors WebView-produced audio and has no native resume
         // path, so a restarted service would only sit idle.
-        Log.i(TAG, "onStartCommand: action=" + (intent != null ? intent.getAction() : "null")
+        Log.i(TAG, "onStartCommand: action=" + action
                 + " flags=" + flags + " startId=" + startId + " -> START_NOT_STICKY");
         super.onStartCommand(intent, flags, startId);
         return START_NOT_STICKY;
+    }
+
+    /**
+     * Ends a start that arrived while no WebView is attached. Media3 builds the notification's
+     * play action with {@code PendingIntent.getForegroundService}, and a service started that way
+     * crashes the app if it stops (or lets ten seconds pass) before calling
+     * {@code startForeground}, so the service enters the foreground for an instant first.
+     */
+    private void stopWithoutWebView() {
+        try {
+            Util.setForegroundServiceNotification(this, MEDIA_NOTIFICATION_ID,
+                    buildPlaceholderNotification(),
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK, "mediaPlayback");
+        } catch (RuntimeException e) {
+            // Refused, as for a plain startService() from the background. Such a start has no
+            // foreground promise to keep.
+            Log.i(TAG, "stopWithoutWebView: could not enter the foreground: " + e);
+        }
+        removeMediaNotification("no WebView is attached");
+        stopSelf();
+    }
+
+    /** A notification to enter the foreground with for an instant, in Media3's own channel. */
+    private Notification buildPlaceholderNotification() {
+        NotificationManagerCompat.from(this).createNotificationChannel(
+                new NotificationChannelCompat.Builder(
+                        DefaultMediaNotificationProvider.DEFAULT_CHANNEL_ID,
+                        NotificationManagerCompat.IMPORTANCE_LOW)
+                        .setName(getString(DefaultMediaNotificationProvider.DEFAULT_CHANNEL_NAME_RESOURCE_ID))
+                        .build());
+        return new NotificationCompat.Builder(this, DefaultMediaNotificationProvider.DEFAULT_CHANNEL_ID)
+                .setSmallIcon(androidx.media3.session.R.drawable.media3_notification_small_icon)
+                .setContentTitle(getApplicationInfo().loadLabel(getPackageManager()))
+                .setSilent(true)
+                .build();
+    }
+
+    /**
+     * Takes the service out of the foreground and cancels the media notification, now. Media3
+     * cancels it too once the session is released, but only on a later turn of the main looper,
+     * and it leaves a paused notification detached from the service. Where the process may not
+     * live that long (the task was swiped away, the service is going down) the notification would
+     * stay on screen with nothing behind it.
+     */
+    private void removeMediaNotification(String why) {
+        try {
+            ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE);
+            NotificationManagerCompat.from(this).cancel(MEDIA_NOTIFICATION_ID);
+            Log.i(TAG, "removeMediaNotification: " + why);
+        } catch (RuntimeException e) {
+            Log.w(TAG, "removeMediaNotification (" + why + ") failed", e);
+        }
+    }
+
+    /**
+     * The activity a tap on the media notification opens: the app's launcher activity, with the
+     * intent a launcher icon sends, so a running task is brought forward as it is rather than a
+     * second activity started on top of it. {@code null} if the app has no launcher activity.
+     */
+    @Nullable
+    private PendingIntent buildSessionActivity() {
+        try {
+            Intent launch = getPackageManager().getLaunchIntentForPackage(getPackageName());
+            if (launch == null) {
+                Log.w(TAG, "buildSessionActivity: no launcher activity — tapping the media"
+                        + " notification will not open the app");
+                return null;
+            }
+            launch.setPackage(null);
+            launch.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED);
+            int flags = PendingIntent.FLAG_UPDATE_CURRENT;
+            if (Build.VERSION.SDK_INT >= 23) {
+                flags |= PendingIntent.FLAG_IMMUTABLE;
+            }
+            return PendingIntent.getActivity(this, 0, launch, flags);
+        } catch (RuntimeException e) {
+            Log.w(TAG, "buildSessionActivity: could not build the launch intent", e);
+            return null;
+        }
     }
 
     @Override
@@ -229,6 +354,9 @@ public class MediaSessionService extends androidx.media3.session.MediaSessionSer
                 + " playWhenReady=" + (player != null && player.getPlayWhenReady())
                 + " -> " + (stopping ? "stopSelf()" : "keep running"));
         if (stopping) {
+            // The system usually kills the process right after this callback, before the service
+            // is destroyed, so the notification has to go here.
+            removeMediaNotification("task removed while not playing");
             stopSelf();
         }
         super.onTaskRemoved(rootIntent);
@@ -240,6 +368,7 @@ public class MediaSessionService extends androidx.media3.session.MediaSessionSer
         final String action = intent != null ? intent.getAction() : null;
         if (action == null) {
             Log.i(TAG, "onBind: actionless intent -> LocalBinder");
+            localClientBound = true;
             return localBinder;
         }
         // Media3 controllers (androidx.media3.session.MediaSessionService action) and legacy
@@ -247,6 +376,27 @@ public class MediaSessionService extends androidx.media3.session.MediaSessionSer
         // superclass.
         Log.i(TAG, "onBind: action=" + action + " -> super (Media3/media browser)");
         return super.onBind(intent);
+    }
+
+    @Override
+    public boolean onUnbind(@Nullable Intent intent) {
+        if (intent == null || intent.getAction() == null) {
+            Log.i(TAG, "onUnbind: last local client gone");
+            localClientBound = false;
+            // true, so that the next local bind is reported through onRebind: onBind is only
+            // called for the first one.
+            return true;
+        }
+        return super.onUnbind(intent);
+    }
+
+    @Override
+    public void onRebind(@Nullable Intent intent) {
+        if (intent == null || intent.getAction() == null) {
+            Log.i(TAG, "onRebind: local client bound again");
+            localClientBound = true;
+        }
+        super.onRebind(intent);
     }
 
     @Nullable
@@ -269,6 +419,7 @@ public class MediaSessionService extends androidx.media3.session.MediaSessionSer
             player.release();
         }
         player = null;
+        removeMediaNotification("service destroyed");
         super.onDestroy();
     }
 

@@ -12,13 +12,20 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
 import static org.robolectric.Shadows.shadowOf;
 
+import android.app.Notification;
+import android.app.NotificationManager;
+import android.app.PendingIntent;
 import android.app.Service;
+import android.content.ComponentName;
+import android.content.Context;
 import android.content.Intent;
+import android.content.IntentFilter;
 import android.os.Bundle;
 import android.os.IBinder;
 import android.os.Looper;
 
 import androidx.media3.session.MediaSession;
+import androidx.test.core.app.ApplicationProvider;
 import androidx.media3.session.SessionCommand;
 import androidx.media3.session.SessionResult;
 
@@ -37,6 +44,7 @@ import org.robolectric.Robolectric;
 import org.robolectric.RobolectricTestRunner;
 import org.robolectric.android.controller.ServiceController;
 import org.robolectric.annotation.Config;
+import org.robolectric.shadows.ShadowPackageManager;
 
 /** Tests for the Media3 session service lifecycle and binding behavior. */
 @RunWith(RobolectricTestRunner.class)
@@ -110,6 +118,8 @@ public class MediaSessionServiceTest {
     public void onStartCommandReturnsNotSticky() {
         // The proxy mirrors WebView audio and has no native resume path, so the OS must not
         // resurrect the service as a sessionless zombie.
+        service.onBind(new Intent(service, MediaSessionService.class));
+
         int result = service.onStartCommand(new Intent(service, MediaSessionService.class), 0, 1);
 
         assertEquals(Service.START_NOT_STICKY, result);
@@ -152,6 +162,197 @@ public class MediaSessionServiceTest {
             a.destroy();
             b.destroy();
         }
+    }
+
+    // --- Tapping the notification opens the app ----------------------------------------------
+
+    private static ComponentName registerLauncherActivity() {
+        Context context = ApplicationProvider.getApplicationContext();
+        ComponentName launcher = new ComponentName(context, "com.example.MainActivity");
+        ShadowPackageManager packageManager = shadowOf(context.getPackageManager());
+        packageManager.addActivityIfNotPresent(launcher);
+        IntentFilter filter = new IntentFilter(Intent.ACTION_MAIN);
+        filter.addCategory(Intent.CATEGORY_LAUNCHER);
+        packageManager.addIntentFilterForActivity(launcher, filter);
+        return launcher;
+    }
+
+    @Test
+    public void sessionActivityOpensTheLauncherActivity() {
+        ComponentName launcher = registerLauncherActivity();
+        ServiceController<MediaSessionService> controller =
+                Robolectric.buildService(MediaSessionService.class).create();
+        try {
+            PendingIntent sessionActivity = controller.get().getMediaSession().getSessionActivity();
+
+            assertNotNull("without a session activity a tap on the notification does nothing",
+                    sessionActivity);
+            assertTrue(shadowOf(sessionActivity).isActivityIntent());
+            Intent launch = shadowOf(sessionActivity).getSavedIntent();
+            // The intent a launcher icon sends, so a running task is brought forward as it is.
+            assertEquals(Intent.ACTION_MAIN, launch.getAction());
+            assertTrue(launch.hasCategory(Intent.CATEGORY_LAUNCHER));
+            assertEquals(launcher, launch.getComponent());
+            assertNull(launch.getPackage());
+            assertEquals(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED,
+                    launch.getFlags());
+            assertTrue((shadowOf(sessionActivity).getFlags() & PendingIntent.FLAG_IMMUTABLE) != 0);
+        } finally {
+            controller.destroy();
+        }
+    }
+
+    @Test
+    public void sessionIsStillBuiltWhenTheAppHasNoLauncherActivity() {
+        // The @Before service was created with no launcher activity registered.
+        assertNotNull(service.getMediaSession());
+        assertNull(service.getMediaSession().getSessionActivity());
+    }
+
+    // --- No notification without a live session behind it --------------------------------------
+
+    private static NotificationManager notificationManager() {
+        return (NotificationManager) ApplicationProvider.getApplicationContext()
+                .getSystemService(Context.NOTIFICATION_SERVICE);
+    }
+
+    /** Stands in for the media notification Media3 posts (it posts none under Robolectric). */
+    private static void postMediaNotification() {
+        Context context = ApplicationProvider.getApplicationContext();
+        Notification notification = new Notification.Builder(context, "default_channel_id")
+                .setSmallIcon(android.R.drawable.ic_media_play)
+                .setContentTitle("Chapter 1")
+                .build();
+        notificationManager().notify(MediaSessionService.MEDIA_NOTIFICATION_ID, notification);
+    }
+
+    private static boolean mediaNotificationShown() {
+        return shadowOf(notificationManager())
+                .getNotification(MediaSessionService.MEDIA_NOTIFICATION_ID) != null;
+    }
+
+    @Test
+    public void createRemovesANotificationLeftByAnEarlierProcess() {
+        // Media3 detaches a paused notification from the service, so it outlives a process the
+        // system kills, with a dead session behind it.
+        postMediaNotification();
+        assertTrue(mediaNotificationShown());
+
+        ServiceController<MediaSessionService> controller =
+                Robolectric.buildService(MediaSessionService.class).create();
+        try {
+            assertFalse(mediaNotificationShown());
+        } finally {
+            controller.destroy();
+        }
+    }
+
+    @Test
+    public void taskRemovedWhilePausedRemovesTheNotification() {
+        service.getPlayer().updateSessionState(
+                "paused", "Title", "Artist", "Album", null, 100.0, 0.0, 1.0,
+                java.util.Set.of("play", "pause"));
+        shadowOf(Looper.getMainLooper()).idle();
+        postMediaNotification();
+
+        service.onTaskRemoved(new Intent(service, MediaSessionService.class));
+
+        // Before the service is destroyed: the process is usually killed right after the callback.
+        assertFalse(mediaNotificationShown());
+        assertTrue(shadowOf(service).isStoppedBySelf());
+    }
+
+    @Test
+    public void taskRemovedWhilePlayingKeepsTheNotification() {
+        service.getPlayer().updateSessionState(
+                "playing", "Title", "Artist", "Album", null, 100.0, 0.0, 1.0,
+                java.util.Set.of("play", "pause"));
+        shadowOf(Looper.getMainLooper()).idle();
+        postMediaNotification();
+
+        service.onTaskRemoved(new Intent(service, MediaSessionService.class));
+
+        assertTrue(mediaNotificationShown());
+        assertFalse(shadowOf(service).isStoppedBySelf());
+    }
+
+    @Test
+    public void destroyRemovesTheNotification() {
+        postMediaNotification();
+
+        serviceController.destroy();
+        serviceController = null;
+
+        assertFalse(mediaNotificationShown());
+    }
+
+    // --- A start with no WebView attached --------------------------------------------------------
+
+    private Intent playButtonIntent() {
+        Intent intent = new Intent(Intent.ACTION_MEDIA_BUTTON);
+        intent.setClass(service, MediaSessionService.class);
+        intent.putExtra(Intent.EXTRA_KEY_EVENT,
+                new android.view.KeyEvent(android.view.KeyEvent.ACTION_DOWN,
+                        android.view.KeyEvent.KEYCODE_MEDIA_PLAY));
+        return intent;
+    }
+
+    @Test
+    public void startWithNoLocalClientRemovesTheNotificationAndStops() {
+        // What the play button of a notification that outlived its process does: it brings the
+        // service up in a fresh process, with no WebView to play anything.
+        postMediaNotification();
+
+        int result = service.onStartCommand(playButtonIntent(), 0, 1);
+
+        assertEquals(Service.START_NOT_STICKY, result);
+        assertFalse(mediaNotificationShown());
+        assertTrue(shadowOf(service).isStoppedBySelf());
+        // Entered the foreground first: a service started with startForegroundService() crashes
+        // the app if it stops without having done so.
+        assertEquals(MediaSessionService.MEDIA_NOTIFICATION_ID,
+                shadowOf(service).getLastForegroundNotificationId());
+        assertTrue(shadowOf(service).isForegroundStopped());
+    }
+
+    @Test
+    public void startWithALocalClientIsLeftToMedia3() {
+        Intent localBind = new Intent(service, MediaSessionService.class);
+        service.onBind(localBind);
+
+        service.onStartCommand(new Intent(service, MediaSessionService.class), 0, 1);
+
+        assertFalse(shadowOf(service).isStoppedBySelf());
+    }
+
+    @Test
+    public void localClientIsTrackedAcrossUnbindAndRebind() {
+        Intent localBind = new Intent(service, MediaSessionService.class);
+        service.onBind(localBind);
+        // true, so that the next local bind is reported through onRebind.
+        assertTrue(service.onUnbind(localBind));
+        service.onRebind(localBind);
+
+        service.onStartCommand(new Intent(service, MediaSessionService.class), 0, 1);
+        assertFalse("a rebound local client means a WebView is attached again",
+                shadowOf(service).isStoppedBySelf());
+
+        service.onUnbind(localBind);
+        service.onStartCommand(playButtonIntent(), 0, 2);
+        assertTrue(shadowOf(service).isStoppedBySelf());
+    }
+
+    @Test
+    public void unbindOfAMedia3ClientDoesNotCountAsTheLocalClientLeaving() {
+        service.onBind(new Intent(service, MediaSessionService.class));
+        Intent media3 = new Intent(androidx.media3.session.MediaSessionService.SERVICE_INTERFACE);
+        media3.setClass(service, MediaSessionService.class);
+        service.onBind(media3);
+
+        service.onUnbind(media3);
+        service.onStartCommand(new Intent(service, MediaSessionService.class), 0, 1);
+
+        assertFalse(shadowOf(service).isStoppedBySelf());
     }
 
     // --- Custom-action args marshalling (F-1) --------------------------------------------------

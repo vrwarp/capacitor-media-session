@@ -39,6 +39,7 @@ __There is one notable difference compared to the Web API__: You have to explici
 * **Audio focus and phone calls** (Android, opt-in) — `setAudioFocusPolicy({ mode: 'owned' })` pauses/resumes your audio around calls and other apps; see [Phone calls and other interruptions](#phone-calls-and-other-interruptions-android).
 * **Async, size-aware artwork** — `http(s)://` and `data:` URIs; a single best-fit image is selected by size, downsampled and capped at 8&nbsp;MB; `http <-> https` cross-protocol redirects are followed (bounded hop count).
 * **Service lifecycle config** — the Android `foregroundService` key chooses `'always'` (started at load) vs. during-playback only.
+* **Notification opens the app** (Android) — a tap on the media notification, or on the system media controls, brings the app to the front; see [The media notification](#the-media-notification-android).
 * **Graceful Web/iOS degradation** — Web and iOS map onto `navigator.mediaSession`; custom actions are a silent no-op there.
 
 ### Custom actions (Android)
@@ -96,6 +97,16 @@ await MediaSession.addListener('interruption', ({ phase, reason, shouldResume })
 * "May duck" losses (notification sounds, navigation prompts) are left to Android's automatic ducking unless you pass `pauseWhenDucked: true`.
 
 Do not combine `'owned'` with audio played through an `<audio>` element: Chromium requests focus for that element too, and the two requests take focus from each other. On Web and iOS `setAudioFocusPolicy` is a no-op.
+
+### The media notification (Android)
+
+The notification is shown while the playback state is `'playing'` or `'paused'` and removed on `'none'`. Tapping it, or the media controls in the quick settings and on the lock screen, opens the app's launcher activity.
+
+The audio comes from the WebView, so the notification is only useful while that WebView is alive. The plugin removes it when nothing could act on it any more:
+
+* when the app is swiped away from the recent apps while not playing;
+* when the page reloads (the session returns to `'none'` until the new page sets it; register your action handlers and set the state again from the new page);
+* when the app next starts, if the system killed the app's process while playback was paused. Until then such a leftover notification can stay on screen; tapping it opens the app.
 
 ### Configuration (Android)
 
