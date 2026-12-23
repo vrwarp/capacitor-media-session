@@ -339,7 +339,14 @@ public class MediaSessionPlugin extends Plugin {
         // before playback starts).
         NotificationManagerCompat.from(getContext()).cancel(MediaSessionService.MEDIA_NOTIFICATION_ID);
 
-        getBridge().addWebViewListener(pageListener);
+        // Not during load(): Capacitor loads its plugins while it builds the bridge, and only
+        // afterwards gives the bridge its final list of WebView listeners. A listener added now
+        // goes into the list that is about to be replaced, and is never called.
+        mainHandler.post(() -> {
+            if (!destroyed) {
+                getBridge().addWebViewListener(pageListener);
+            }
+        });
 
         if (!startServiceOnlyDuringPlayback) {
             // Defer one looper turn so that EVERY mutation of service/serviceBindingRequested happens
